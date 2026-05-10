@@ -1,7 +1,8 @@
 /**
  * scraper.js
  * Mengambil data spasial dari ArcGIS REST API Gistaru ATR/BPN
- * Endpoint utama: https://gistaru.atrbpn.go.id/arcgis/rest/services
+ * Semua request diproksikan melalui /api/proxy dan /api/discover
+ * agar terhindar dari masalah CORS browser.
  */
 
 'use strict';
@@ -10,6 +11,34 @@
 // KONFIGURASI ENDPOINT
 // ──────────────────────────────────────────────
 const ARCGIS_BASE = 'https://gistaru.atrbpn.go.id/arcgis/rest/services';
+
+/**
+ * Bangun URL proxy untuk satu ArcGIS endpoint.
+ * Semua query params diteruskan, "url" adalah target aslinya.
+ *
+ * @param {string} arcgisUrl  - URL lengkap ke ArcGIS (sudah termasuk path)
+ * @param {object} params     - tambahan query params
+ * @returns {string}
+ */
+function buildProxyUrl(arcgisUrl, params = {}) {
+  const base = new URL('/api/proxy', location.origin);
+  base.searchParams.set('url', arcgisUrl);
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) base.searchParams.set(k, v);
+  });
+  return base.toString();
+}
+
+/**
+ * Bangun URL discover untuk service metadata.
+ * @param {string} serviceUrl
+ * @returns {string}
+ */
+function buildDiscoverUrl(serviceUrl) {
+  const base = new URL('/api/discover', location.origin);
+  base.searchParams.set('url', serviceUrl);
+  return base.toString();
+}
 
 /**
  * Daftar service yang diketahui dari Gistaru.
@@ -111,22 +140,22 @@ function setStatus(text, type = 'idle') {
 // ──────────────────────────────────────────────
 
 /**
- * Ambil metadata dari MapServer/FeatureServer
+ * Ambil metadata dari MapServer/FeatureServer (via proxy)
  * @param {string} serviceUrl  - full URL ke MapServer/FeatureServer
  * @returns {Promise<object>}
  */
 async function fetchServiceMeta(serviceUrl) {
-  const url = `${serviceUrl}?f=json`;
+  const url = buildProxyUrl(serviceUrl, { f: 'json' });
   log(`Mengambil metadata: ${serviceUrl}`, 'dim');
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
-  if (data.error) throw new Error(data.error.message);
+  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
   return data;
 }
 
 /**
- * Query layer dari MapServer/FeatureServer
+ * Query layer dari MapServer/FeatureServer (via proxy)
  * @param {string} serviceUrl
  * @param {number} layerId
  * @param {object} options
@@ -140,7 +169,8 @@ async function queryLayer(serviceUrl, layerId, options = {}) {
     resultOffset = 0,
   } = options;
 
-  const params = new URLSearchParams({
+  // Bangun params ArcGIS
+  const arcgisParams = {
     where,
     outFields,
     f: 'geojson',
@@ -148,20 +178,21 @@ async function queryLayer(serviceUrl, layerId, options = {}) {
     resultOffset,
     returnGeometry: true,
     geometryPrecision: 6,
-  });
+  };
 
   if (bbox) {
-    params.set('geometry', bbox.join(','));
-    params.set('geometryType', 'esriGeometryEnvelope');
-    params.set('inSR', '4326');
-    params.set('spatialRel', 'esriSpatialRelIntersects');
+    arcgisParams.geometry       = bbox.join(',');
+    arcgisParams.geometryType   = 'esriGeometryEnvelope';
+    arcgisParams.inSR           = '4326';
+    arcgisParams.spatialRel     = 'esriSpatialRelIntersects';
   }
 
-  // Coba FeatureServer dulu, fallback ke query MapServer
-  const queryUrl = `${serviceUrl}/${layerId}/query?${params}`;
-  log(`Query: .../${layerId}/query?where=${where}&n=${maxFeatures}`, 'dim');
+  const arcgisTarget = `${serviceUrl}/${layerId}/query`;
+  const proxyUrl = buildProxyUrl(arcgisTarget, arcgisParams);
 
-  const res = await fetch(queryUrl);
+  log(`Query (proxy): .../${layerId}/query?where=${where}&n=${maxFeatures}`, 'dim');
+
+  const res = await fetch(proxyUrl);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const text = await res.text();
 
@@ -172,7 +203,7 @@ async function queryLayer(serviceUrl, layerId, options = {}) {
     throw new Error('Respons bukan JSON valid');
   }
 
-  if (data.error) throw new Error(`ArcGIS Error: ${data.error.message}`);
+  if (data.error) throw new Error(`ArcGIS Error: ${data.error.message || JSON.stringify(data.error)}`);
   return data;
 }
 
@@ -242,12 +273,16 @@ async function queryAll(serviceUrl, layerId, options = {}) {
 }
 
 /**
- * Discover semua layers dari sebuah service URL
+ * Discover semua layers dari sebuah service URL (via /api/discover)
  */
 async function discoverLayers(serviceUrl) {
-  const meta = await fetchServiceMeta(serviceUrl);
-  const layers = meta.layers || [];
-  return layers.map(l => ({ id: l.id, name: l.name, type: l.type }));
+  const url = buildDiscoverUrl(serviceUrl);
+  log(`Discover layers (proxy): ${serviceUrl}`, 'dim');
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.error) throw new Error(data.message || 'Gagal discover layers');
+  return data.layers || [];
 }
 
 // ──────────────────────────────────────────────
@@ -322,6 +357,8 @@ window.Scraper = {
   State,
   log,
   setStatus,
+  buildProxyUrl,
+  buildDiscoverUrl,
   fetchServiceMeta,
   queryLayer,
   queryAll,
